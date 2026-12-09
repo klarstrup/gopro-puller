@@ -311,7 +311,11 @@ const videosByVolume: Record<
     volume: string;
     chapterFilePaths: string[];
     cameraName: string;
-    date: Date;
+    isGoPro: boolean;
+    lastModified: number;
+    // Recording span, worked out from file times once durations are known.
+    start: Date;
+    end: Date;
     vidNumber?: number;
     totalDuration: number;
     totalSize: number;
@@ -361,7 +365,10 @@ await Promise.all(
                     volume,
                     chapterFilePaths: [],
                     cameraName,
-                    date: new Date(stats.mtimeMs),
+                    isGoPro: dir.includes("GOPRO"),
+                    lastModified: 0,
+                    start: new Date(0),
+                    end: new Date(0),
                     vidNumber,
                     totalDuration: 0,
                     totalSize: 0,
@@ -373,6 +380,7 @@ await Promise.all(
                 )!;
                 video.chapterFilePaths.push(filePath);
                 video.totalSize += stats.size;
+                video.lastModified = Math.max(video.lastModified, stats.mtimeMs);
               }),
           ),
         ),
@@ -396,6 +404,17 @@ await Promise.all(
   ),
 );
 Object.keys(videosByVolume).forEach((volume) => {
+  for (const video of videosByVolume[volume]) {
+    // GoPros stamp each chapter file with the time it *ended*; Nikon stamps the
+    // time recording *started*. (The embedded creation_time is no better: some
+    // GoPros write local time, others UTC.)
+    const durationMs = video.totalDuration * 1000;
+    const start = video.isGoPro
+      ? video.lastModified - durationMs
+      : video.lastModified;
+    video.start = new Date(start);
+    video.end = new Date(start + durationMs);
+  }
   if (!videosByVolume[volume].length) {
     console.warn(`Warning: Disk \`${volume}\` has no videos on it.`);
 
@@ -405,6 +424,46 @@ Object.keys(videosByVolume).forEach((volume) => {
 console.warn("");
 console.timeEnd("Getting video durations");
 
+// Preselect the latest shoot: the most recent video plus every video, on any
+// card, that was rolling at the same time (give or take `shootGap` of clock
+// drift between cameras). Test clips from a few minutes before and last week's
+// leftovers stay unticked; tick them yourself if you want them. (Selecting two
+// videos from one camera also changes the output names to include video numbers.)
+const shootGap = 5 * 60 * 1000;
+function latestShoot<T extends { start: Date; end: Date }>(videos: T[]) {
+  let shoot: T[] = [];
+  let shootEnd = -Infinity;
+  for (const video of videos.toSorted((a, b) => +a.start - +b.start)) {
+    if (+video.start > shootEnd + shootGap) shoot = [];
+    shoot.push(video);
+    shootEnd = Math.max(shootEnd, +video.end);
+  }
+  return shoot;
+}
+const formatTimestamp = (date: Date) =>
+  date.toLocaleString("da-DK", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+const formatClock = (date: Date) =>
+  date.toLocaleTimeString("da-DK", { hour: "2-digit", minute: "2-digit" });
+
+const preselected = new Set(latestShoot(Object.values(videosByVolume).flat()));
+if (preselected.size) {
+  const shoot = [...preselected];
+  const start = new Date(Math.min(...shoot.map((v) => +v.start)));
+  const end = new Date(Math.max(...shoot.map((v) => +v.end)));
+  console.log(
+    `Preselected the latest shoot, ${formatTimestamp(start)}–${formatClock(end)}: ` +
+      `${shoot.length} videos on ${new Set(shoot.map((v) => v.volume)).size} cards.`,
+  );
+}
+
 const selections = await inquirer.prompt<
   Record<string, (typeof videosByVolume)[keyof typeof videosByVolume]>
 >(
@@ -413,20 +472,13 @@ const selections = await inquirer.prompt<
     name: volume,
     message: `Select videos to pull from ${volume}`,
     choices: videos
-      .sort((a, b) => b.date.valueOf() - a.date.valueOf())
+      .sort((a, b) => +b.start - +a.start)
       .map((v) => ({
-        name: `Timestamp: ${v.date.toLocaleString("da-DK", {
-          day: "2-digit",
-          month: "2-digit",
-          year: "numeric",
-          hour12: false,
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit",
-        })}. Duration: ${secondsToTimemark(~~v.totalDuration)}. Camera: ${
-          v.cameraName
-        }. Vid No.: ${v.vidNumber}`,
+        name: `Timestamp: ${formatTimestamp(v.start)}–${formatClock(v.end)}. Duration: ${secondsToTimemark(
+          ~~v.totalDuration,
+        )}. Camera: ${v.cameraName}. Vid No.: ${v.vidNumber}`,
         value: v,
+        checked: preselected.has(v),
       })),
   })),
 );
@@ -500,7 +552,11 @@ console.log(
     `(~${GB(bytesNeeded)} of ${GB(bytesFree)} free)...`,
 );
 
-const pullVideo = async (video: (typeof selectedVideos)[number]) => {
+// Returns whether the video was already there; reports progress as a fraction.
+const pullVideo = async (
+  video: (typeof selectedVideos)[number],
+  onProgress: (fraction: number) => void,
+): Promise<"skipped" | "pulled"> => {
   const { chapterFilePaths, totalDuration } = video;
   const destinationFile = destinationFileFor(video);
   const hevcBitrate = hevcBitrateByVideo.get(video);
@@ -521,7 +577,7 @@ const pullVideo = async (video: (typeof selectedVideos)[number]) => {
           "",
         )}`,
       );
-      return;
+      return "skipped";
     }
 
     const bar = multi.newBar(
@@ -533,10 +589,13 @@ const pullVideo = async (video: (typeof selectedVideos)[number]) => {
     );
 
     await copyFile(onlyVideo, destinationFile, {
-      onProgress: ({ writtenBytes, size }) => bar.update(writtenBytes / size),
+      onProgress: ({ writtenBytes, size }) => {
+        bar.update(writtenBytes / size);
+        onProgress(writtenBytes / size);
+      },
     });
 
-    return;
+    return "pulled";
   }
 
   if (destinationStat) {
@@ -553,7 +612,7 @@ const pullVideo = async (video: (typeof selectedVideos)[number]) => {
           "",
         )}`,
       );
-      return;
+      return "skipped";
     }
   }
 
@@ -618,9 +677,12 @@ const pullVideo = async (video: (typeof selectedVideos)[number]) => {
             );
           })
           .on("progress", ({ timemark }) => {
-            if (!bar.complete) {
-              bar.update(timemarkToSeconds(timemark) / totalDuration);
-            }
+            const fraction = Math.min(
+              1,
+              timemarkToSeconds(timemark) / totalDuration,
+            );
+            if (!bar.complete) bar.update(fraction);
+            onProgress(fraction);
           })
           .on("end", (_stdout: string | null, stderr: string | null) =>
             resolve(stderr ?? ""),
@@ -638,7 +700,7 @@ const pullVideo = async (video: (typeof selectedVideos)[number]) => {
       if (Math.abs(outputDuration - totalDuration) < 1) {
         bar!.update(1);
         bar!.complete = true;
-        return;
+        return "pulled";
       }
 
       const problem =
@@ -669,12 +731,72 @@ function logTail(log: string | null) {
 // A failed video doesn't stop the others; failures are listed at the end.
 const selectedVideosByVolume = Map.groupBy(selectedVideos, (v) => v.volume);
 const failures: string[] = [];
+
+// Overall progress, counted in bytes of source footage: a fair measure of work
+// whether copying (I/O-bound) or encoding (time tracks pixel rate, as does the
+// source bitrate). Videos that turn out to be done already, or that fail, drop
+// out of the total.
+const cards = [...selectedVideosByVolume.values()].map((videos) => ({
+  videos,
+  total: videos.reduce((sum, v) => sum + v.totalSize, 0),
+  done: 0,
+  startedAt: Date.now(),
+}));
+const overallBar = multi.newBar("All videos [:bar] :percent  :remaining", {
+  total: 1000,
+  width: 40,
+});
+const formatDuration = (seconds: number) => {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h ? `${h}h ${pad(m)}m` : m ? `${m}m ${pad(s)}s` : `${s}s`;
+};
+let lastOverallRender = 0;
+const renderOverall = (force = false) => {
+  if (overallBar.complete || (!force && Date.now() - lastOverallRender < 500)) {
+    return;
+  }
+  lastOverallRender = Date.now();
+  const total = cards.reduce((sum, card) => sum + card.total, 0);
+  const done = cards.reduce((sum, card) => sum + card.done, 0);
+  // Cards run in parallel, so the end is whenever the slowest card finishes,
+  // each at the pace it has managed so far.
+  const secondsLeft = Math.max(
+    0,
+    ...cards
+      .filter((card) => card.total > card.done)
+      .map((card) => {
+        const bytesPerSecond =
+          card.done / ((Date.now() - card.startedAt) / 1000);
+        return (card.total - card.done) / bytesPerSecond;
+      }),
+  );
+  overallBar.update(total ? Math.min(1, done / total) : 1, {
+    remaining: Number.isFinite(secondsLeft)
+      ? `${formatDuration(secondsLeft)} left (done ~${formatClock(
+          new Date(Date.now() + secondsLeft * 1000),
+        )})`
+      : "estimating...",
+  });
+};
+renderOverall(true);
+
 await Promise.all(
-  [...selectedVideosByVolume.values()].map(async (videos) => {
-    for (const video of videos) {
+  cards.map(async (card) => {
+    for (const video of card.videos) {
+      const doneBefore = card.done;
       try {
-        await pullVideo(video);
+        const result = await pullVideo(video, (fraction) => {
+          card.done = doneBefore + fraction * video.totalSize;
+          renderOverall();
+        });
+        if (result === "skipped") card.total -= video.totalSize;
+        card.done = doneBefore + (result === "pulled" ? video.totalSize : 0);
       } catch (error) {
+        card.total -= video.totalSize;
+        card.done = doneBefore;
         // A card that vanished mid-read (flaky reader, loose plug, hub power)
         // is the usual cause, so say which physical reader to go replug.
         const cardGone = await fs
@@ -688,6 +810,8 @@ await Promise.all(
             : `\n  Card: ${reader}.`);
         failures.push(message);
         console.error(`\nFailed: ${message}`);
+      } finally {
+        renderOverall(true);
       }
     }
   }),
