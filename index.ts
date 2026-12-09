@@ -7,12 +7,87 @@ import inquirer from "inquirer";
 import Multiprogress from "multi-progress";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
-const sessionName = `2026-05-14-Exelerate-RUST`;
+const sessionName = `2026-12-05-Vulvatorious-Voxhall`;
 //const destinationFolder = `~/Volumes/@klarstrup2/${sessionName}`;
 const destinationFolder = `./${sessionName}`;
 
-const getDuration = (target: string): Promise<number> =>
+// How videos are written:
+// - "hevc_videotoolbox": re-encode on the Mac's hardware encoder. Roughly a
+//   quarter of the source size; ~7x realtime per 1080p30 video.
+// - "copy": stream copy. Fastest and lossless, but output is as large as the
+//   source footage.
+const videoCodec: "hevc_videotoolbox" | "copy" = "hevc_videotoolbox";
+// hevc_videotoolbox bitrate for 1080p30. Other formats scale by pixel rate
+// (width × height × fps) to the power 0.75, since bigger frames and higher frame
+// rates need fewer bits per pixel: 1080p60 ≈ 16.8, 4K30 ≈ 28 Mbit/s.
+const hevcBitrateAt1080p30 = 10_000_000;
+
+// Reads the duration straight from the MP4 `moov/mvhd` box. Only touches a
+// handful of box headers, so it's far cheaper than spawning ffprobe per file.
+async function readMp4Duration(target: string): Promise<number | null> {
+  const fh = await fs.open(target, "r");
+  try {
+    const fileSize = (await fh.stat()).size;
+    const buf = Buffer.alloc(32);
+
+    const readBoxHeader = async (offset: number, end: number) => {
+      const { bytesRead } = await fh.read(buf, 0, 16, offset);
+      if (bytesRead < 8) return null;
+      let size = buf.readUInt32BE(0);
+      const type = buf.toString("latin1", 4, 8);
+      let headerSize = 8;
+      if (size === 1) {
+        if (bytesRead < 16) return null;
+        size = Number(buf.readBigUInt64BE(8));
+        headerSize = 16;
+      } else if (size === 0) {
+        size = end - offset;
+      }
+      if (size < headerSize) return null;
+      return { size, type, headerSize };
+    };
+
+    for (let offset = 0; offset + 8 <= fileSize; ) {
+      const box = await readBoxHeader(offset, fileSize);
+      if (!box) return null;
+
+      if (box.type === "moov") {
+        const moovEnd = Math.min(offset + box.size, fileSize);
+        for (let child = offset + box.headerSize; child + 8 <= moovEnd; ) {
+          const childBox = await readBoxHeader(child, moovEnd);
+          if (!childBox) return null;
+
+          if (childBox.type === "mvhd") {
+            await fh.read(buf, 0, 32, child + childBox.headerSize);
+            const version = buf[0];
+            const timescale =
+              version === 1 ? buf.readUInt32BE(20) : buf.readUInt32BE(12);
+            const duration =
+              version === 1
+                ? Number(buf.readBigUInt64BE(24))
+                : buf.readUInt32BE(16);
+            return timescale ? duration / timescale : null;
+          }
+          child += childBox.size;
+        }
+        return null;
+      }
+      offset += box.size;
+    }
+    return null;
+  } finally {
+    await fh.close();
+  }
+}
+
+const getDuration = async (target: string): Promise<number> =>
+  (await readMp4Duration(target).catch(() => null)) ??
+  (await ffprobeDuration(target));
+
+const ffprobeDuration = (target: string): Promise<number> =>
   new Promise((resolve, reject) =>
     execFile(
       "ffprobe",
@@ -30,6 +105,41 @@ const getDuration = (target: string): Promise<number> =>
       },
     ),
   );
+
+const probeVideoStream = (
+  target: string,
+): Promise<{ width: number; height: number; fps: number }> =>
+  new Promise((resolve, reject) =>
+    execFile(
+      "ffprobe",
+      [
+        ...["-v", "error", "-select_streams", "v:0"],
+        ...["-show_entries", "stream=width,height,avg_frame_rate"],
+        ...["-of", "json", target],
+      ],
+      (err, stdout, stderr) => {
+        if (err) return reject(err.code === "ENOENT" ? err : new Error(stderr));
+        const { width, height, avg_frame_rate } = JSON.parse(stdout).streams[0];
+        const [num, den = 1] = String(avg_frame_rate).split("/").map(Number);
+        resolve({ width, height, fps: num / den });
+      },
+    ),
+  );
+
+async function hevcBitrateFor(video: {
+  chapterFilePaths: string[];
+  totalSize: number;
+  totalDuration: number;
+}) {
+  const { width, height, fps } = await probeVideoStream(
+    video.chapterFilePaths[0],
+  );
+  const pixelRateVs1080p30 = (width * height * fps) / (1920 * 1080 * (30000 / 1001));
+  const scaled = hevcBitrateAt1080p30 * pixelRateVs1080p30 ** 0.75;
+  // Never encode above the source's own bitrate; that only wastes space.
+  const sourceBitrate = (video.totalSize * 8) / video.totalDuration;
+  return Math.round(Math.min(scaled, sourceBitrate));
+}
 
 function timemarkToSeconds(timemark: string) {
   if (typeof timemark === "number") return timemark;
@@ -94,7 +204,86 @@ async function getDeviceNameFromFile(videoPath: string): Promise<string> {
   return regexDeviceName || "Unknown Device";
 }
 
+const run = (command: string, args: string[]) =>
+  new Promise<string>((resolve, reject) =>
+    execFile(command, args, (err, stdout) => (err ? reject(err) : resolve(stdout))),
+  );
+
+type UsbDevice = {
+  _name: string;
+  location_id?: string;
+  device_speed?: string;
+  Media?: { bsd_name?: string }[];
+  _items?: UsbDevice[];
+};
+
+const usbSpeeds: Record<string, string> = {
+  super_speed_plus: "USB 3 (10 Gbit/s)",
+  super_speed: "USB 3",
+  high_speed: "USB 2",
+  full_speed: "USB 1",
+};
+
+// "0x02140000 / 7": after the bus byte, each hex digit is the port number at
+// one tier of hubs, so the last non-zero digit is the port the reader is in.
+function usbPort(locationId = "") {
+  const route = (parseInt(locationId, 16) & 0xffffff)
+    .toString(16)
+    .padStart(6, "0")
+    .replace(/0+$/, "");
+  if (!route) return undefined;
+  return `${route.length > 1 ? "hub " : ""}port ${route.at(-1)}`;
+}
+
+// Which physical reader each volume's card sits in, e.g. "built-in SD slot" or
+// "MXT USB Device, hub port 4, USB 2". Looked up up front: once a card drops off
+// the bus its device is gone, and so is any way to tell which reader it was.
+async function describeCardReaders(volumes: string[]) {
+  const usbDeviceByDisk = new Map<string, UsbDevice>();
+  const walk = (devices: UsbDevice[] = []) => {
+    for (const device of devices) {
+      for (const media of device.Media ?? []) {
+        if (media.bsd_name) usbDeviceByDisk.set(media.bsd_name, device);
+      }
+      walk(device._items);
+    }
+  };
+  walk(
+    await run("system_profiler", ["SPUSBDataType", "-json"])
+      .then((json) => JSON.parse(json).SPUSBDataType)
+      .catch(() => []),
+  );
+
+  return new Map(
+    await Promise.all(
+      volumes.map(async (volume) => {
+        const info = await run("diskutil", ["info", `/Volumes/${volume}`]).catch(
+          () => "",
+        );
+        const field = (name: string) =>
+          info.match(new RegExp(`^\\s*${name}:\\s*(.+)$`, "m"))?.[1].trim();
+
+        const usbDevice = usbDeviceByDisk.get(field("Part of Whole") ?? "");
+        const description = usbDevice
+          ? [
+              usbDevice._name.trim(),
+              usbPort(usbDevice.location_id),
+              usbSpeeds[usbDevice.device_speed ?? ""],
+            ]
+              .filter(Boolean)
+              .join(", ")
+          : field("Protocol") === "Secure Digital" &&
+              field("Device Location") === "Internal"
+            ? "built-in SD slot"
+            : field("Device / Media Name");
+        return [volume, description] as const;
+      }),
+    ),
+  );
+}
+
 const allVolumes = await fs.readdir(`/Volumes/`);
+const readerByVolume = await describeCardReaders(allVolumes);
 const { selectedVolumes } = await inquirer.prompt<{
   selectedVolumes: string[];
 }>([
@@ -102,8 +291,13 @@ const { selectedVolumes } = await inquirer.prompt<{
     type: "checkbox",
     name: "selectedVolumes",
     message: "Pick volumes to pull videos from",
-    choices: allVolumes,
-    default: allVolumes.filter((volume) => volume.startsWith("Untitled")),
+    choices: allVolumes.map((volume) => ({
+      name: readerByVolume.get(volume)
+        ? `${volume}  (${readerByVolume.get(volume)})`
+        : volume,
+      value: volume,
+      checked: volume.startsWith("Untitled"),
+    })),
   },
 ]);
 
@@ -120,8 +314,12 @@ const videosByVolume: Record<
     date: Date;
     vidNumber?: number;
     totalDuration: number;
+    totalSize: number;
   }[]
 > = {};
+// Chapters of the same video share a camera, so only probe one of them. Caching
+// the promise (not the result) dedupes probes that are still in flight.
+const deviceNameByVideo = new Map<string, Promise<string>>();
 await Promise.all(
   selectedVolumes.map(async (volume) => {
     if (!videosByVolume[volume]) videosByVolume[volume] = [];
@@ -140,12 +338,16 @@ await Promise.all(
                 let [, vidNumber] =
                   fileName.match(/\d{2}(\d{4})/)?.map(Number) || [];
 
-                let cameraName =
-                  videosByVolume[volume].find((v) => v.vidNumber === vidNumber)
-                    ?.cameraName ||
-                  (dir.includes("GOPRO")
-                    ? await getDeviceNameFromFile(filePath)
-                    : "NikonZ30");
+                let cameraName = "NikonZ30";
+                if (dir.includes("GOPRO")) {
+                  const key = `${volume}/${vidNumber ?? filePath}`;
+                  let deviceName = deviceNameByVideo.get(key);
+                  if (!deviceName) {
+                    deviceName = getDeviceNameFromFile(filePath);
+                    deviceNameByVideo.set(key, deviceName);
+                  }
+                  cameraName = await deviceName;
+                }
 
                 if (cameraName === "NikonZ30") {
                   [, vidNumber] =
@@ -162,12 +364,15 @@ await Promise.all(
                     date: new Date(stats.mtimeMs),
                     vidNumber,
                     totalDuration: 0,
+                    totalSize: 0,
                   });
                 }
 
-                videosByVolume[volume]
-                  .find((v) => v.vidNumber === vidNumber)!
-                  .chapterFilePaths.push(filePath);
+                const video = videosByVolume[volume].find(
+                  (v) => v.vidNumber === vidNumber,
+                )!;
+                video.chapterFilePaths.push(filePath);
+                video.totalSize += stats.size;
               }),
           ),
         ),
@@ -232,101 +437,275 @@ const selectedVideos = Object.values(selections).flat();
 console.time("Copy/Concatenate time");
 console.log(`Creating destination folder ${destinationFolder}...`);
 await fs.mkdir(destinationFolder, { recursive: true });
-console.log(`Copying videos to ${destinationFolder}...`);
 
 const areThereMultipleVideosFromTheSameCamera = selectedVideos.some(
   ({ cameraName }, _, videos) =>
     videos.filter((v) => v.cameraName === cameraName).length > 1,
 );
 
-await Promise.all(
-  selectedVideos.map(async (video) => {
-    const { cameraName, chapterFilePaths, vidNumber, totalDuration } = video;
-    const destinationFile = areThereMultipleVideosFromTheSameCamera
-      ? `${destinationFolder}/${sessionName}-${cameraName}-${vidNumber}.MP4`
-      : `${destinationFolder}/${sessionName}-${cameraName}.MP4`;
+const destinationFileFor = ({
+  cameraName,
+  vidNumber,
+}: (typeof selectedVideos)[number]) =>
+  areThereMultipleVideosFromTheSameCamera
+    ? `${destinationFolder}/${sessionName}-${cameraName}-${vidNumber}.MP4`
+    : `${destinationFolder}/${sessionName}-${cameraName}.MP4`;
 
-    const destinationStat: Stats | null = await fs
-      .stat(destinationFile)
-      .catch(() => null);
+const hevcBitrateByVideo = new Map(
+  videoCodec === "hevc_videotoolbox"
+    ? await Promise.all(
+        selectedVideos.map(
+          async (video) => [video, await hevcBitrateFor(video)] as const,
+        ),
+      )
+    : [],
+);
 
-    if (chapterFilePaths.length === 1) {
-      const onlyVideo = chapterFilePaths[0];
-      const sourceStat = await fs.stat(onlyVideo);
+// Audio is stream copied; GoPro AAC is ~190 kbit/s, Nikon ~256 kbit/s.
+const audioBitrateAllowance = 320_000;
+const estimatedOutputSize = (video: (typeof selectedVideos)[number]) => {
+  const videoBitrate = hevcBitrateByVideo.get(video);
+  if (videoBitrate === undefined) return video.totalSize;
+  return Math.min(
+    video.totalSize,
+    ((videoBitrate + audioBitrateAllowance) * video.totalDuration) / 8,
+  );
+};
 
-      if (destinationStat && sourceStat.size <= destinationStat.size) {
-        console.log(
-          `Already copied ${destinationFile.replace(
-            destinationFolder + "/",
-            "",
-          )}`,
-        );
-        return;
-      }
+// Check that everything fits before writing anything instead of dying with
+// ENOSPC halfway through. An existing destination file is overwritten (or
+// skipped as done), so only the difference still has to fit.
+const bytesNeeded = (
+  await Promise.all(
+    selectedVideos.map(async (video) => {
+      const existing = await fs
+        .stat(destinationFileFor(video))
+        .catch(() => null);
+      return Math.max(0, estimatedOutputSize(video) - (existing?.size ?? 0));
+    }),
+  )
+).reduce((a, b) => a + b, 0);
+const { bavail, bsize } = await fs.statfs(destinationFolder);
+const bytesFree = bavail * bsize;
+const GB = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
+if (bytesNeeded > bytesFree) {
+  throw new Error(
+    `Not enough space in ${destinationFolder}: need ${GB(bytesNeeded)}, ` +
+      `${GB(bytesFree)} free (${GB(bytesNeeded - bytesFree)} short).`,
+  );
+}
 
-      const bar = multi.newBar(
-        `Copying ${destinationFile.replace(
+console.log(
+  `Pulling videos to ${destinationFolder} with ${videoCodec} ` +
+    `(~${GB(bytesNeeded)} of ${GB(bytesFree)} free)...`,
+);
+
+const pullVideo = async (video: (typeof selectedVideos)[number]) => {
+  const { chapterFilePaths, totalDuration } = video;
+  const destinationFile = destinationFileFor(video);
+  const hevcBitrate = hevcBitrateByVideo.get(video);
+
+  const destinationStat: Stats | null = await fs
+    .stat(destinationFile)
+    .catch(() => null);
+
+  // A single chapter in copy mode is just a file copy; no ffmpeg needed.
+  if (hevcBitrate === undefined && chapterFilePaths.length === 1) {
+    const onlyVideo = chapterFilePaths[0];
+    const sourceStat = await fs.stat(onlyVideo);
+
+    if (destinationStat && sourceStat.size <= destinationStat.size) {
+      console.log(
+        `Already copied ${destinationFile.replace(
           destinationFolder + "/",
           "",
-        )} [:bar] :percent :etas`,
-        { total: sourceStat.size },
+        )}`,
       );
-
-      await copyFile(onlyVideo, destinationFile, {
-        onProgress: ({ writtenBytes, size }) => bar.update(writtenBytes / size),
-      });
-
       return;
     }
 
-    const ffmpegCommand = ffmpeg();
-    for (const path of chapterFilePaths.sort()) ffmpegCommand.input(path);
+    const bar = multi.newBar(
+      `Copying ${destinationFile.replace(
+        destinationFolder + "/",
+        "",
+      )} [:bar] :percent :etas`,
+      { total: sourceStat.size },
+    );
 
-    if (destinationStat) {
-      const destinationDuration = await getDuration(destinationFile);
+    await copyFile(onlyVideo, destinationFile, {
+      onProgress: ({ writtenBytes, size }) => bar.update(writtenBytes / size),
+    });
 
-      if (~~destinationDuration === ~~totalDuration) {
-        console.log(
-          `Already concatenated ${destinationFile.replace(
-            destinationFolder + "/",
-            "",
-          )}`,
-        );
+    return;
+  }
+
+  if (destinationStat) {
+    // A partially written file has no moov box, so treat probe failure as
+    // "not done" rather than aborting every other copy.
+    const destinationDuration = await getDuration(destinationFile).catch(
+      () => 0,
+    );
+
+    if (Math.abs(destinationDuration - totalDuration) < 1) {
+      console.log(
+        `Already pulled ${destinationFile.replace(
+          destinationFolder + "/",
+          "",
+        )}`,
+      );
+      return;
+    }
+  }
+
+  // Join chapters with the concat *demuxer*, which feeds them to one output as a
+  // single continuous input. (fluent-ffmpeg's mergeToFile uses the concat
+  // *filter* instead, which forces a software re-encode.)
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gopro-puller-"));
+  const listFile = path.join(tmpDir, "chapters.txt");
+  await fs.writeFile(
+    listFile,
+    chapterFilePaths
+      .sort()
+      .map((p) => `file '${p.replaceAll("'", "'\\''")}'`)
+      .join("\n"),
+  );
+
+  const buildCommand = () =>
+    ffmpeg()
+      .input(listFile)
+      .inputOptions([
+        "-f concat",
+        "-safe 0",
+        // Hardware decoding: same speed (the encoder is the bottleneck) but far
+        // less CPU, which matters with one encode running per card.
+        ...(hevcBitrate === undefined ? [] : ["-hwaccel videotoolbox"]),
+      ])
+      .outputOptions([
+        "-map 0:v:0",
+        "-map 0:a:0?",
+        ...(hevcBitrate === undefined
+          ? ["-c copy"]
+          : [
+              "-c:v hevc_videotoolbox",
+              `-b:v ${hevcBitrate}`,
+              // QuickTime/Finder only play HEVC in MP4 when it's tagged hvc1.
+              "-tag:v hvc1",
+              "-c:a copy",
+            ]),
+      ])
+      .output(destinationFile);
+
+  if (process.env.DEBUG) {
+    console.log("ffmpeg " + buildCommand()._getArguments().join(" "));
+  }
+
+  const label = destinationFile.replace(destinationFolder + "/", "");
+  const verb =
+    hevcBitrate === undefined
+      ? "Concatenating"
+      : `Encoding @ ${(hevcBitrate / 1e6).toFixed(1)} Mbit/s`;
+  const maxAttempts = 2;
+
+  try {
+    for (let attempt = 1; ; attempt++) {
+      let bar: ProgressBar;
+      const ffmpegLog = await new Promise<string>((resolve, reject) =>
+        buildCommand()
+          .on("start", () => {
+            bar = multi.newBar(
+              `${attempt > 1 ? `(attempt ${attempt}) ` : ""}${verb} ${label} [:bar] :percent :etas`,
+              { total: totalDuration },
+            );
+          })
+          .on("progress", ({ timemark }) => {
+            if (!bar.complete) {
+              bar.update(timemarkToSeconds(timemark) / totalDuration);
+            }
+          })
+          .on("end", (_stdout: string | null, stderr: string | null) =>
+            resolve(stderr ?? ""),
+          )
+          .on("error", (err: Error, _stdout: string | null, stderr: string | null) =>
+            reject(new Error(`${label}: ${err.message}\n${logTail(stderr)}`)),
+          )
+          .run(),
+      );
+
+      // ffmpeg treats a read error on its input (e.g. a card reader hiccup) as
+      // the end of the input: it finalizes a truncated file and exits 0. So a
+      // clean exit proves nothing; check that the output is actually complete.
+      const outputDuration = await getDuration(destinationFile).catch(() => 0);
+      if (Math.abs(outputDuration - totalDuration) < 1) {
+        bar!.update(1);
+        bar!.complete = true;
         return;
       }
-    }
 
-    if (process.env.DEBUG) {
-      console.log("ffmpeg " + ffmpegCommand._getArguments().join(" "));
+      const problem =
+        `${label}: ffmpeg stopped at ${secondsToTimemark(~~outputDuration)} ` +
+        `of ${secondsToTimemark(~~totalDuration)}.\n${logTail(ffmpegLog)}`;
+      if (attempt >= maxAttempts) throw new Error(problem);
+      console.warn(`\n${problem}\nRetrying...`);
     }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+};
 
-    let bar: ProgressBar;
-    await new Promise((resolve, reject) =>
-      ffmpegCommand
-        .on("start", () => {
-          bar = multi.newBar(
-            `Concatenating ${destinationFile.replace(
-              destinationFolder + "/",
-              "",
-            )} [:bar] :percent :etas`,
-            { total: totalDuration },
-          );
-        })
-        .on("progress", ({ timemark }) => {
-          if (!bar.complete) {
-            bar.update(timemarkToSeconds(timemark) / totalDuration);
-          }
-        })
-        .on("end", () => {
-          bar.update(1);
-          bar.complete = true;
-          resolve(undefined);
-        })
-        .on("error", reject)
-        .mergeToFile(destinationFile, "/tmp"),
-    );
+// The interesting part of an ffmpeg log: its `[component] message` lines,
+// without the indented stream info or the progress lines.
+function logTail(log: string | null) {
+  return (log ?? "")
+    .split("\n")
+    .filter((line) => line.startsWith("["))
+    .slice(-8)
+    .map((line) => `  | ${line}`)
+    .join("\n");
+}
+
+// Each card reader is its own bottleneck: parallel streams off one card just
+// interleave reads without adding throughput, so go card-parallel but
+// video-sequential. Files finish one after another instead of all at the end.
+// A failed video doesn't stop the others; failures are listed at the end.
+const selectedVideosByVolume = Map.groupBy(selectedVideos, (v) => v.volume);
+const failures: string[] = [];
+await Promise.all(
+  [...selectedVideosByVolume.values()].map(async (videos) => {
+    for (const video of videos) {
+      try {
+        await pullVideo(video);
+      } catch (error) {
+        // A card that vanished mid-read (flaky reader, loose plug, hub power)
+        // is the usual cause, so say which physical reader to go replug.
+        const cardGone = await fs
+          .readdir(`/Volumes/${video.volume}/DCIM`)
+          .then(() => false, () => true);
+        const reader = `${video.volume} in ${readerByVolume.get(video.volume) ?? "unknown reader"}`;
+        const message =
+          (error instanceof Error ? error.message : String(error)) +
+          (cardGone
+            ? `\n  Card ${reader} disconnected. Replug it (ideally into another reader or port) and rerun.`
+            : `\n  Card: ${reader}.`);
+        failures.push(message);
+        console.error(`\nFailed: ${message}`);
+      }
+    }
   }),
 );
 
 console.timeEnd("Copy/Concatenate time");
 console.timeEnd("Total time");
+
+if (failures.length) {
+  console.error(
+    `\n${failures.length} of ${selectedVideos.length} videos failed ` +
+      `(details above; rerun to retry just those):\n` +
+      failures
+        .map((message) => {
+          const lines = message.split("\n");
+          return `- ${lines[0]}\n${lines.at(-1)}`; // what failed + which card
+        })
+        .join("\n"),
+  );
+  process.exitCode = 1;
+}
