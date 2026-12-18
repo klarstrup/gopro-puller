@@ -10,7 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-const sessionName = `2026-12-05-Vulvatorious-Voxhall`;
+const sessionName = `2026-12-11-Vulvatorious-Hotel-Cecil`;
 //const destinationFolder = `~/Volumes/@klarstrup2/${sessionName}`;
 const destinationFolder = `./${sessionName}`;
 
@@ -122,6 +122,26 @@ const probeVideoStream = (
         const { width, height, avg_frame_rate } = JSON.parse(stdout).streams[0];
         const [num, den = 1] = String(avg_frame_rate).split("/").map(Number);
         resolve({ width, height, fps: num / den });
+      },
+    ),
+  );
+
+// GoPro telemetry (GPS, gyro, accelerometer…) lives in a data stream tagged
+// `gpmd`, at an index that varies by model. Undefined when there is none (Nikon).
+const findTelemetryStream = (target: string): Promise<number | undefined> =>
+  new Promise((resolve, reject) =>
+    execFile(
+      "ffprobe",
+      [
+        ...["-v", "error"],
+        ...["-show_entries", "stream=index,codec_tag_string"],
+        ...["-of", "json", target],
+      ],
+      (err, stdout, stderr) => {
+        if (err) return reject(err.code === "ENOENT" ? err : new Error(stderr));
+        const streams: { index: number; codec_tag_string: string }[] =
+          JSON.parse(stdout).streams;
+        resolve(streams.find((s) => s.codec_tag_string === "gpmd")?.index);
       },
     ),
   );
@@ -552,6 +572,14 @@ console.log(
     `(~${GB(bytesNeeded)} of ${GB(bytesFree)} free)...`,
 );
 
+// Give the output the source's file date, so Finder sorts and shows it by when
+// it was shot rather than when it was pulled.
+const keepFileDate = (
+  video: (typeof selectedVideos)[number],
+  destinationFile: string,
+) =>
+  fs.utimes(destinationFile, new Date(), new Date(video.lastModified));
+
 // Returns whether the video was already there; reports progress as a fraction.
 const pullVideo = async (
   video: (typeof selectedVideos)[number],
@@ -594,6 +622,7 @@ const pullVideo = async (
         onProgress(writtenBytes / size);
       },
     });
+    await keepFileDate(video, destinationFile);
 
     return "pulled";
   }
@@ -619,12 +648,15 @@ const pullVideo = async (
   // Join chapters with the concat *demuxer*, which feeds them to one output as a
   // single continuous input. (fluent-ffmpeg's mergeToFile uses the concat
   // *filter* instead, which forces a software re-encode.)
+  const sortedChapters = chapterFilePaths.toSorted();
+  // The concat demuxer exposes the first chapter's streams, so find it there.
+  const telemetryStream = await findTelemetryStream(sortedChapters[0]);
+
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gopro-puller-"));
   const listFile = path.join(tmpDir, "chapters.txt");
   await fs.writeFile(
     listFile,
-    chapterFilePaths
-      .sort()
+    sortedChapters
       .map((p) => `file '${p.replaceAll("'", "'\\''")}'`)
       .join("\n"),
   );
@@ -642,6 +674,7 @@ const pullVideo = async (
       .outputOptions([
         "-map 0:v:0",
         "-map 0:a:0?",
+        ...(telemetryStream === undefined ? [] : [`-map 0:${telemetryStream}`]),
         ...(hevcBitrate === undefined
           ? ["-c copy"]
           : [
@@ -650,7 +683,12 @@ const pullVideo = async (
               // QuickTime/Finder only play HEVC in MP4 when it's tagged hvc1.
               "-tag:v hvc1",
               "-c:a copy",
+              "-c:d copy",
             ]),
+        // The concat demuxer drops the chapters' own metadata, recording date
+        // included. Use the start time worked out from file times, which is
+        // correct where the cameras' embedded creation_time isn't (see above).
+        `-metadata creation_time=${video.start.toISOString()}`,
       ])
       .output(destinationFile);
 
@@ -698,6 +736,7 @@ const pullVideo = async (
       // clean exit proves nothing; check that the output is actually complete.
       const outputDuration = await getDuration(destinationFile).catch(() => 0);
       if (Math.abs(outputDuration - totalDuration) < 1) {
+        await keepFileDate(video, destinationFile);
         bar!.update(1);
         bar!.complete = true;
         return "pulled";
