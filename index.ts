@@ -25,6 +25,17 @@ const videoCodec: "hevc_videotoolbox" | "copy" = "hevc_videotoolbox";
 // rates need fewer bits per pixel: 1080p60 ≈ 16.8, 4K30 ≈ 28 Mbit/s.
 const hevcBitrateAt1080p30 = 10_000_000;
 
+// `./index.ts --dry-run`: scan and pick as usual, then list what would be
+// pulled where, and stop before writing anything.
+const dryRun = process.argv.includes("--dry-run");
+
+// For problems the user has to sort out, not bugs: the message alone reads
+// better than a stack trace.
+function stop(message: string): never {
+  console.error(`\n${message}`);
+  process.exit(1);
+}
+
 // Finds a box by its path from the top of an MP4 file, e.g. ["moov", "mvhd"],
 // and returns where its contents start and end. Only touches box headers on
 // the way, so it's far cheaper than spawning ffprobe per file.
@@ -79,25 +90,32 @@ async function readMp4Duration(target: string): Promise<number | null> {
   }
 }
 
-// The camera's serial number (CASN), from the GPMF settings GoPros (HERO6 and
-// later) write into the file header. Undefined if it isn't there.
-async function readGoProSerial(target: string): Promise<string | undefined> {
+// A text entry in GPMF data, with everything but letters and digits removed.
+// A GPMF entry is a 4-byte key, a type byte, a size byte and a 2-byte repeat
+// count, followed by size × repeat bytes of data.
+function gpmfText(gpmf: Buffer, key: string): string | undefined {
+  const at = gpmf.indexOf(key);
+  if (at < 0 || at + 8 > gpmf.length) return undefined;
+  const end = at + 8 + gpmf[at + 5] * gpmf.readUInt16BE(at + 6);
+  const text = gpmf
+    .toString("latin1", at + 8, Math.min(end, gpmf.length))
+    .replace(/[^a-zA-Z0-9]/g, "");
+  return text || undefined;
+}
+
+// The camera model (MINF, "HERO8 Black" → "HERO8Black") and serial number
+// (CASN), from the GPMF settings GoPros (HERO6 and later) write into the file
+// header. Reading them from there is far cheaper than from the telemetry.
+async function readGoProHeader(
+  target: string,
+): Promise<{ model?: string; serial?: string }> {
   const fh = await fs.open(target, "r");
   try {
     const box = await findMp4Box(fh, ["moov", "udta", "GPMF"]);
-    if (!box) return undefined;
+    if (!box) return {};
     const gpmf = Buffer.alloc(Math.min(box.end - box.start, 1_000_000));
     await fh.read(gpmf, 0, gpmf.length, box.start);
-
-    // A GPMF entry: 4-byte key, type byte, size byte, 2-byte repeat count,
-    // then size × repeat bytes of data.
-    const at = gpmf.indexOf("CASN");
-    if (at < 0 || at + 8 > gpmf.length) return undefined;
-    const end = at + 8 + gpmf[at + 5] * gpmf.readUInt16BE(at + 6);
-    const serial = gpmf
-      .toString("latin1", at + 8, Math.min(end, gpmf.length))
-      .replace(/[^a-zA-Z0-9]/g, "");
-    return serial || undefined;
+    return { model: gpmfText(gpmf, "MINF"), serial: gpmfText(gpmf, "CASN") };
   } finally {
     await fh.close();
   }
@@ -218,6 +236,7 @@ function secondsToTimemark(seconds: number) {
 
 // The camera model, from the device name (DVNM) in the GoPro telemetry, with
 // everything but letters and digits removed: "HERO10 Black" → "HERO10Black".
+// For files whose header doesn't say (GoPros before HERO6).
 async function getDeviceNameFromFile(videoPath: string): Promise<string> {
   const telemetryStream = await findTelemetryStream(videoPath);
   if (telemetryStream === undefined) {
@@ -374,6 +393,8 @@ const videosByVolume: Record<
     totalSize: number;
     // Tells apart two cameras of the same model; GoPro only.
     cameraSerial?: string;
+    // Chapter numbers absent from the run 1, 2, 3… of those found; GoPro only.
+    missingChapters: number[];
   }[]
 > = {};
 // Chapters of the same video share a camera, so only probe one of them. Caching
@@ -414,19 +435,24 @@ await Promise.all(
                   const key = `${volume}/${vidNumber ?? filePath}`;
                   let camera = cameraByVideo.get(key);
                   if (!camera) {
-                    camera = Promise.all([
-                      // Still pull a video whose model can't be read, just
-                      // under a generic name.
-                      getDeviceNameFromFile(filePath).catch((error) => {
-                        console.warn(
-                          `Warning: Can't tell which GoPro recorded ${filePath} ` +
-                            `(${error instanceof Error ? error.message : error}); ` +
-                            `calling it "GoPro".`,
-                        );
-                        return "GoPro";
-                      }),
-                      readGoProSerial(filePath).catch(() => undefined),
-                    ]).then(([name, serial]) => ({ name, serial }));
+                    camera = (async () => {
+                      const { model, serial } = await readGoProHeader(
+                        filePath,
+                      ).catch(() => ({ model: undefined, serial: undefined }));
+                      const name =
+                        model ??
+                        // Still pull a video whose model can't be read, just
+                        // under a generic name.
+                        (await getDeviceNameFromFile(filePath).catch((error) => {
+                          console.warn(
+                            `Warning: Can't tell which GoPro recorded ${filePath} ` +
+                              `(${error instanceof Error ? error.message : error}); ` +
+                              `calling it "GoPro".`,
+                          );
+                          return "GoPro";
+                        }));
+                      return { name, serial };
+                    })();
                     cameraByVideo.set(key, camera);
                   }
                   ({ name: cameraName, serial: cameraSerial } = await camera);
@@ -452,6 +478,7 @@ await Promise.all(
                     totalDuration: 0,
                     totalSize: 0,
                     cameraSerial,
+                    missingChapters: [],
                   });
                 }
 
@@ -514,6 +541,30 @@ Object.keys(videosByVolume).forEach((volume) => {
       : video.lastModified;
     video.start = new Date(start);
     video.end = new Date(start + durationMs);
+
+    // GoPro names chapters GX010012.MP4, GX020012.MP4…: chapter, then video
+    // number. The join can't tell a chapter is missing, and the output would
+    // still pass its length check (that's the sum of the chapters found), so
+    // look for gaps here. (A missing *last* chapter can't be told from a
+    // video that just ended there.)
+    if (video.isGoPro) {
+      const chapters = new Set(
+        video.chapterFilePaths.map((p) =>
+          Number(path.basename(p).match(/(\d{2})\d{4}\.MP4$/)?.[1]),
+        ),
+      );
+      const lastChapter = Math.max(...chapters);
+      for (let chapter = 1; chapter < lastChapter; chapter++) {
+        if (!chapters.has(chapter)) video.missingChapters.push(chapter);
+      }
+      if (video.missingChapters.length) {
+        console.warn(
+          `Warning: Video ${video.vidNumber} on \`${volume}\` is missing ` +
+            `chapter ${video.missingChapters.join(", ")} of ${lastChapter}; ` +
+            `pulling it will leave a jump where that footage was.`,
+        );
+      }
+    }
   }
   if (!videosByVolume[volume].length) {
     console.warn(`Warning: Disk \`${volume}\` has no videos on it.`);
@@ -579,15 +630,21 @@ const selections = await inquirer.prompt<
         )}. Camera: ${v.cameraName}${
           // The same last 4 digits that tell same-model cameras' files apart.
           v.cameraSerial ? ` (serial …${v.cameraSerial.slice(-4)})` : ""
-        }. Vid No.: ${v.vidNumber}`,
+        }. Vid No.: ${v.vidNumber}${
+          v.missingChapters.length
+            ? `. ⚠ Missing chapter ${v.missingChapters.join(", ")}`
+            : ""
+        }`,
         value: v,
         checked: preselected.has(v),
       })),
   })),
 );
 const selectedVideos = Object.values(selections).flat();
-
-// throw new Error("dry run - remove this line");
+if (!selectedVideos.length) {
+  console.log("No videos selected; nothing to pull.");
+  process.exit(0);
+}
 
 // Two cameras of the same model would get the same name, so when the selection
 // has more than one of a model, add the end of each camera's serial number:
@@ -620,7 +677,7 @@ const clashes = [...Map.groupBy(selectedVideos, destinationFileFor)].filter(
   ([, videos]) => videos.length > 1,
 );
 if (clashes.length) {
-  throw new Error(
+  stop(
     `These videos would be saved under the same name:\n` +
       clashes
         .map(
@@ -635,15 +692,17 @@ if (clashes.length) {
   );
 }
 
-console.time("Copy/Concatenate time");
-console.log(`Creating destination folder ${destinationFolder}...`);
-await fs.mkdir(destinationFolder, { recursive: true });
-
+// Measured up front for the space estimate. A card can drop off while you sit
+// at the picker, so a video that can't be measured now is estimated at its full
+// source size and measured again when its turn comes; if its card is still
+// gone then, it fails like any other video, with the "replug it" message,
+// instead of taking every other card down with it.
 const hevcBitrateByVideo = new Map(
   videoCodec === "hevc_videotoolbox"
     ? await Promise.all(
         selectedVideos.map(
-          async (video) => [video, await hevcBitrateFor(video)] as const,
+          async (video) =>
+            [video, await hevcBitrateFor(video).catch(() => undefined)] as const,
         ),
       )
     : [],
@@ -673,15 +732,37 @@ const bytesNeeded = (
     }),
   )
 ).reduce((a, b) => a + b, 0);
-const { bavail, bsize } = await fs.statfs(destinationFolder);
+// The folder may not exist yet (it's created only once there's something to
+// write), so measure the disk it will be on.
+const { bavail, bsize } = await fs
+  .statfs(destinationFolder)
+  .catch(() => fs.statfs(path.dirname(destinationFolder)));
 const bytesFree = bavail * bsize;
 const GB = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
 if (bytesNeeded > bytesFree) {
-  throw new Error(
+  stop(
     `Not enough space in ${destinationFolder}: need ${GB(bytesNeeded)}, ` +
       `${GB(bytesFree)} free (${GB(bytesNeeded - bytesFree)} short).`,
   );
 }
+
+if (dryRun) {
+  console.log(`Dry run: would pull to ${destinationFolder} with ${videoCodec}:`);
+  for (const video of selectedVideos) {
+    console.log(
+      `- video ${video.vidNumber} on \`${video.volume}\` → ` +
+        `${path.basename(destinationFileFor(video))} (~${GB(estimatedOutputSize(video))})`,
+    );
+  }
+  console.log(
+    `~${GB(bytesNeeded)} needed, ${GB(bytesFree)} free. Nothing written.`,
+  );
+  process.exit(0);
+}
+
+console.time("Copy/Concatenate time");
+console.log(`Creating destination folder ${destinationFolder}...`);
+await fs.mkdir(destinationFolder, { recursive: true });
 
 console.log(
   `Pulling videos to ${destinationFolder} with ${videoCodec} ` +
@@ -706,7 +787,11 @@ const pullVideo = async (
   // Written under this name and renamed once complete, so a file under the
   // final name is always a finished one, even after a crash or Ctrl-C.
   const partialFile = `${destinationFile}.partial`;
-  const hevcBitrate = hevcBitrateByVideo.get(video);
+  // Undefined means stream copy. Measured again if it couldn't be up front.
+  const hevcBitrate =
+    videoCodec === "hevc_videotoolbox"
+      ? (hevcBitrateByVideo.get(video) ?? (await hevcBitrateFor(video)))
+      : undefined;
 
   const destinationStat: Stats | null = await fs
     .stat(destinationFile)
